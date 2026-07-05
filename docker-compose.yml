@@ -1,0 +1,188 @@
+# ============================================================
+# Enterprise RAG System - Docker Compose
+# ============================================================
+#
+# 一键启动:
+#   docker-compose up -d
+#
+# 服务说明:
+#   - rag-api:    FastAPI RAG 服务 (port 8000)
+#   - milvus:     Milvus 2.5+ 向量数据库 (port 19530, 9091)
+#   - etcd:       Milvus 元数据存储
+#   - minio:      Milvus 对象存储
+#   - redis:      缓存服务 (port 6379)
+#
+# 部署要求:
+#   - Docker Engine 20.10+
+#   - 内存 >= 8GB (Milvus standalone 需要至少 4GB)
+#   - 磁盘 >= 20GB
+# ============================================================
+
+version: '3.8'
+
+services:
+
+  # ─── RAG API ──────────────────────────────────────────────
+  rag-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Milvus
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+      - MILVUS_DB_NAME=default
+      - MILVUS_COLLECTION_NAME=enterprise_knowledge
+      # Embedding
+      - EMBEDDING_MODEL_NAME=BAAI/bge-small-zh-v1.5
+      - EMBEDDING_DIM=512
+      - EMBEDDING_DEVICE=cpu
+      - EMBEDDING_BATCH_SIZE=16
+      # LLM (set your own API key)
+      - LLM_MODEL=gpt-4o-mini
+      - LLM_API_KEY=${LLM_API_KEY:-your-api-key-here}
+      - LLM_BASE_URL=https://api.openai.com/v1
+      # Redis
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=0
+      - REDIS_CACHE_TTL=3600
+      # Chunking
+      - CHUNK_SIZE=512
+      - CHUNK_OVERLAP=50
+      - SEMANTIC_CHUNK_BREAKPOINT_THRESHOLD=95.0
+      # Retrieval
+      - RETRIEVAL_TOP_K=10
+      - RRF_K=60
+      - HYBRID_DENSE_WEIGHT=0.6
+      - HYBRID_SPARSE_WEIGHT=0.4
+      # CRAG
+      - CORRECTIVE_RAG_CONFIDENCE_THRESHOLD=0.5
+      - CORRECTIVE_RAG_MAX_RETRIES=2
+      # Logging
+      - LOG_LEVEL=INFO
+      - LOG_FILE=logs/rag_system.log
+    volumes:
+      - ./data/documents:/app/data/documents
+      - ./logs:/app/logs
+    depends_on:
+      milvus:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  # ─── Milvus Vector Database ───────────────────────────────
+  milvus:
+    image: milvusdb/milvus:v2.5.0
+    container_name: milvus-standalone
+    command: ["milvus", "run", "standalone"]
+    ports:
+      - "19531:19530"   # gRPC (host 19531→container 19530, avoids VMware conflict)
+      - "9092:9091"     # Health check (host 9092→container 9091, avoids VMware conflict)
+    environment:
+      - ETCD_ENDPOINTS=etcd:2379
+      - MINIO_ADDRESS=minio:9000
+      - MINIO_ACCESS_KEY_ID=minioadmin
+      - MINIO_SECRET_ACCESS_KEY=minioadmin
+    volumes:
+      - milvus-data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ─── Etcd (Milvus metadata) ───────────────────────────────
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.16
+    container_name: milvus-etcd
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - etcd-data:/etcd
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
+    restart: unless-stopped
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # ─── MinIO (Milvus object storage) ────────────────────────
+  minio:
+    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    container_name: milvus-minio
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio-data:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    restart: unless-stopped
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # ─── Redis (Cache) ────────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: rag-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+# ─── Volumes ────────────────────────────────────────────────
+volumes:
+  milvus-data:
+    driver: local
+  etcd-data:
+    driver: local
+  minio-data:
+    driver: local
+  redis-data:
+    driver: local
+
+# ─── Network ────────────────────────────────────────────────
+networks:
+  rag-network:
+    driver: bridge

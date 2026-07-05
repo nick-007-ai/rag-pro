@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+*.so
+
+# Virtualenv
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.local
+
+# Data
+data/documents/*
+!data/documents/.gitkeep
+
+# Logs
+logs/*
+!logs/.gitkeep
+
+# Docker
+milvus-data/
+etcd-data/
+minio-data/
+redis-data/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Models
+models/
+*.bin
+*.safetensors
